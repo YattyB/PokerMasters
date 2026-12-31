@@ -36,7 +36,7 @@ python3 --version
 
 The league sandbox launches the bot with `python bot.py`, so make sure `python` exists in the upload sandbox (the league engine provides it; locally use `python3`).
 
-Secret needed for upload: `LEAGUE_TOKEN` in your environment. It is currently **unset**. Keep it in your shell/environment files only — never print, commit, or paste it into this repo or README.
+Secret needed for upload: `LEAGUE_TOKEN` in your environment. Put it in `.env` in the project root (`LEAGUE_TOKEN=...`), which is ignored by `.gitignore`. Never print, commit, or paste it into this repo or README.
 
 ## How the bot runs
 
@@ -103,10 +103,11 @@ python3 localplay.py /tmp/ziptest --deals 100
 
 ## Pending
 
-- `LEAGUE_TOKEN` is unset, so **nothing has been uploaded yet**. Once set, upload and check:
+- Put your token in `.env` (`LEAGUE_TOKEN=your_token_here`), then load `.env` into your shell and upload:
 
 ```bash
 cd /home/imongi/Work/PokerBotLeague/college-poker-bot-league/starter-kit
+set -a; source .env; set +a
 curl -H "Authorization: Bearer $LEAGUE_TOKEN" -F file=@mybot.zip https://league.pokerbotleague.com/api/submit
 curl -H "Authorization: Bearer $LEAGUE_TOKEN" https://league.pokerbotleague.com/api/me/submissions
 ```
