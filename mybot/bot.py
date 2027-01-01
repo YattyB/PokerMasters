@@ -1,446 +1,414 @@
-"""Range-aware 6-max NLHE bot: opponent modelling + Monte Carlo equity + pot odds.
-
-Uses only the Python standard library plus local modules. Debug to stderr only.
-"""
-import random
+"""Exploitative 6-max bot: opponent tracking, weighted ranges, Monte Carlo EV of each action."""
 import sys
+from collections import defaultdict
 
-from pokerbot import Bot, State, all_in, call, check, fold, run
-from equity import DECK, RANKS, best7
-from preflop import PREFLOP_EQ
+import numpy as np
 
-_RV = {r: i for i, r in enumerate(RANKS)}
+from pokerbot import Bot, call, check, fold, raise_to, run
+from evalnp import RANKS, SUITS, POP, STRAIGHT, card, evaluate
+from preflop_table import PCT
 
+# Tunable parameters (tune.py can override them through the BOT_PARAMS environment variable).
+P = dict(
+    open_utg=0.16, open_hj=0.21, open_co=0.30, open_btn=0.47, open_sb=0.40,
+    open_size=2.5, value3=0.35, bluff3=0.06, call_margin=0.0, real_ip=0.92, real_oop=0.72,
+    call_cap=0.40, bet_margin=0.04, raise_margin=0.10, fold_scale=1.0, bet_t=0.62,
+    bluff_floor=0.14, call_t=0.45, post_real=0.90, allin_margin=0.02, sims=1.0, r3_margin=0.0,
+    st_jam=0.54, st_pre=0.25, st_open=8.0, st_limp=1.0,
+)
 
-def _hand_key(c1, c2):
-    r1, r2 = sorted((_RV[c1[0]], _RV[c2[0]]), reverse=True)
-    if r1 == r2:
-        return RANKS[r1] + RANKS[r2]
-    return RANKS[r1] + RANKS[r2] + ('s' if c1[1] == c2[1] else 'o')
-
-
-def _build_combos():
-    combos = []
-    for i, c1 in enumerate(DECK):
-        for c2 in DECK[i + 1:]:
-            key = _hand_key(c1, c2)
-            combos.append((c1, c2, key))
-    eq1 = [PREFLOP_EQ[k][0] for _, _, k in combos]
-    order = sorted(range(len(combos)), key=lambda j: eq1[j])
-    rank = [0.0] * len(combos)
-    i = 0
-    while i < len(order):
-        j = i
-        v = eq1[order[i]]
-        while j < len(order) and eq1[order[j]] == v:
-            j += 1
-        avg = (i + j - 1) / 2.0 / (len(order) - 1)
-        for k in range(i, j):
-            rank[order[k]] = avg
-        i = j
-    return combos, rank, order
+CARDS = [r + s for r in RANKS for s in SUITS]
+BITS = np.array([card(c) for c in CARDS], np.int64)
+INDEX = {c: i for i, c in enumerate(CARDS)}
+C1, C2 = (np.array(x) for x in zip(*[(i, j) for i in range(52) for j in range(i + 1, 52)]))
+COMBO = BITS[C1] | BITS[C2]
 
 
-COMBOS, COMBO_RANK, COMBOS_BY_RANK = _build_combos()
+def _name(i, j):
+    a, b = CARDS[i], CARDS[j]
+    if RANKS.index(a[0]) < RANKS.index(b[0]):
+        a, b = b, a
+    return a[0] + b[0] + ("" if a[0] == b[0] else "s" if a[1] == b[1] else "o")
 
 
-def _strength_fits(strength, min_cat, min_rank=0):
-    return strength[0] > min_cat or (strength[0] == min_cat and len(strength) > 1 and strength[1] >= min_rank)
+CPCT = np.array([PCT[_name(i, j)] for i, j in zip(C1, C2)])
 
 
-def _has_draw(cards, board):
-    if len(board) < 3:
-        return False
-    allc = list(cards) + list(board)
-    suits = {}
-    for c in allc:
-        suits[c[1]] = suits.get(c[1], 0) + 1
-    if max(suits.values()) >= 4:
-        return True
-    rs = sorted({_RV[c[0]] for c in allc}, reverse=True)
-    seen = 1
-    for i in range(1, len(rs)):
-        if rs[i] == rs[i - 1] - 1:
-            seen += 1
-            if seen >= 4:
-                return True
-        else:
-            seen = 1
-    if {12, 0, 1, 2} <= set(rs) or {0, 1, 2, 3} <= set(rs):
-        return True
-    return False
+def sig(x):
+    return 1.0 / (1.0 + np.exp(-np.clip(x, -30, 30)))
 
 
-class MyBot(Bot):
+def board_strength(board):
+    """For all 1326 combos: percentile of the made hand on this board (1 = best), lifted for draws."""
+    bm = 0
+    for c in board:
+        bm |= card(c)
+    h = COMBO | np.int64(bm)
+    score = evaluate(h)
+    live = (COMBO & bm) == 0
+    ref = np.sort(score[live])
+    s = (np.searchsorted(ref, score, "left") + np.searchsorted(ref, score, "right")) / (2.0 * len(ref))
+    if len(board) < 5:
+        suits = [(h >> (13 * k)) & 8191 for k in range(4)]
+        flush_draw = np.zeros(len(h), bool)
+        for k in range(4):
+            mine = ((COMBO >> (13 * k)) & 8191) != 0
+            flush_draw |= (POP[suits[k]] == 4) & mine
+        ranks = suits[0] | suits[1] | suits[2] | suits[3]
+        outs = sum((STRAIGHT[ranks | (1 << r)] != 0).astype(np.int64) for r in range(13))
+        outs = np.where(STRAIGHT[ranks] != 0, 0, outs)
+        s = np.where(outs >= 2, np.maximum(s, 0.64), s)
+        s = np.where(outs == 1, np.maximum(s, 0.48), s)
+        s = np.where(flush_draw, np.maximum(s + 0.08, 0.70), s)
+    return np.clip(s, 0, 1)
+
+
+class Stats:
     def __init__(self):
-        self.stats = {}
-        self.seat_to_pid = {}
-        self.bb = 100
-        self.sb = 50
-        self.n = 6
-        self.rng = random.Random(2026)
+        self.n = defaultdict(float)
+
+    def rate(self, num, den, prior, weight=12.0):
+        return (self.n[num] + prior * weight) / (self.n[den] + weight)
+
+    vpip = property(lambda s: s.rate("vpip", "hands", 0.30))
+    pfr = property(lambda s: s.rate("pfr", "hands", 0.17))
+    threebet = property(lambda s: s.rate("3b", "3b_opp", 0.06))
+    f3bet = property(lambda s: s.rate("f3", "f3_opp", 0.50, 6))
+    fold_bet = property(lambda s: s.rate("fb", "fb_opp", 0.45, 10))
+    agg = property(lambda s: s.rate("agg", "post", 0.30))
+    bluff = property(lambda s: s.rate("bluffs", "shown_bets", P["bluff_floor"], 10))
+
+
+class PokerBot(Bot):
+    def __init__(self):
+        self.stats = defaultdict(Stats)
+        self.rng = np.random.default_rng()
+        self.bb, self.me = 100, None
+        self.cache = {}
 
     def on_start(self, info):
         self.bb = info["big_blind"]
-        self.sb = info["small_blind"]
-        self.n = info["players"]
-        self.stats = {}
-        self.seat_to_pid = {}
+        self.me = info["you"]
 
-    def _stat(self, seat):
-        pid = self.seat_to_pid.get(seat, str(seat))
-        return self.stats.setdefault(pid, {
-            "hands": 0, "vpip": 0, "pfr": 0, "post_aggr": 0, "post_chances": 0,
-            "calls": 0, "folds": 0, "faced": 0, "shown": 0,
-        })
-
-    def on_hand_start(self, hand):
-        players = hand.get("players", [])
-        if len(players) == self.n:
-            self.seat_to_pid = {i: players[i] for i in range(self.n)}
-        for seat in range(self.n):
-            self._stat(seat)["hands"] += 1
-
-    def on_hand_end(self, result):
-        players = result.get("players", [])
-        if len(players) == self.n:
-            self.seat_to_pid = {i: players[i] for i in range(self.n)}
-        hist = result.get("history", [])
-        shown = result.get("shown", {})
-        pre_seen = set()
-        for h in hist:
-            seat = h.get("seat")
-            if seat is None or seat >= self.n:
-                continue
-            d = self._stat(seat)
-            a = h.get("action")
-            st = h.get("street")
+    # ---------- learning ----------
+    def on_hand_end(self, r):
+        ids, history = r["players"], r["history"]
+        raises, vp, pf, dealt = 0, set(), set(), set(range(len(ids)))
+        street, bet_made = "preflop", False
+        aggressors = defaultdict(list)
+        for a in history:
+            s, act, st = a["seat"], a["action"], a["street"]
+            n = self.stats[ids[s]].n
+            if st != street:
+                street, bet_made = st, False
             if st == "preflop":
-                if a in ("call", "raise", "allin") and seat not in pre_seen:
-                    d["vpip"] += 1
-                    pre_seen.add(seat)
-                if a == "raise":
-                    d["pfr"] += 1
-            else:
-                d["post_chances"] += 1
-                if a == "raise":
-                    d["post_aggr"] += 1
-                elif a == "call":
-                    d["calls"] += 1
-                elif a == "fold":
-                    d["folds"] += 1
-        for seat_s, cards in shown.items():
-            try:
-                seat = int(seat_s)
-            except (ValueError, TypeError):
-                continue
-            if 0 <= seat < self.n and len(cards) == 2:
-                d = self._stat(seat)
-                d["shown"] += 1
-
-    def _vpip(self, seat):
-        d = self._stat(seat)
-        if not d or d["hands"] < 8:
-            return 0.50
-        return d["vpip"] / d["hands"]
-
-    def _pfr(self, seat):
-        d = self._stat(seat)
-        if not d or d["hands"] < 8:
-            return 0.15
-        return d["pfr"] / d["hands"]
-
-    def _fold_rate(self, seat):
-        d = self._stat(seat)
-        if not d or (d["calls"] + d["folds"]) < 6:
-            return 0.40
-        return d["folds"] / (d["calls"] + d["folds"])
-
-    def _is_station(self, seat):
-        d = self._stat(seat)
-        if not d or d["hands"] < 15 or d["calls"] < 4:
-            return False
-        return self._vpip(seat) >= 0.90 and self._fold_rate(seat) <= 0.03
-
-    def _is_tight(self, seat):
-        d = self._stat(seat)
-        if not d or d["hands"] < 10:
-            return False
-        return self._vpip(seat) <= 0.42
-
-    def act(self, s: State) -> dict:
-        try:
-            return self._decide(s)
-        except Exception as e:
-            print(f"bot error: {e!r}", file=sys.stderr)
-            return check() if s.can_check else fold()
-
-    def _parse_history(self, s):
-        """Return per-seat preflop action flags and postflop aggression info."""
-        pre = {i: {"raises": 0, "calls": 0, "checked": False, "faced_raise": False} for i in range(self.n)}
-        post_aggr = {i: [] for i in range(self.n)}  # (street, board_len, action)
-        post_call = {i: [] for i in range(self.n)}
-        raises = 0
-        street = "preflop"
-        for h in s.history:
-            st = h.get("street", "preflop")
-            seat = h.get("seat")
-            a = h.get("action")
-            amt = h.get("amount", 0)
-            if seat is None or seat >= self.n:
-                continue
-            if st == "preflop":
-                if a in ("raise", "allin"):
-                    pre[seat]["raises"] += 1
+                if raises == 1 and s not in pf:
+                    n["3b_opp"] += 1
+                    n["3b"] += act == "raise"
+                if raises >= 2 and s in pf:
+                    n["f3_opp"] += 1
+                    n["f3"] += act == "fold"
+                if act in ("call", "raise"):
+                    vp.add(s)
+                if act == "raise":
                     raises += 1
-                    for other in pre:
-                        if other != seat:
-                            pre[other]["faced_raise"] = True
-                elif a == "call":
-                    pre[seat]["calls"] += 1
-                elif a == "check":
-                    pre[seat]["checked"] = True
+                    pf.add(s)
             else:
-                if a in ("raise", "allin"):
-                    post_aggr[seat].append((st, len(s.board), amt))
-                elif a == "call":
-                    post_call[seat].append(st)
-            street = st
-        return pre, post_aggr, post_call, raises
+                n["post"] += act in ("bet", "raise", "call", "check", "fold")
+                if bet_made and act in ("fold", "call", "raise"):
+                    n["fb_opp"] += 1
+                    n["fb"] += act == "fold"
+                if act in ("raise", "bet"):
+                    n["agg"] += 1
+                    bet_made = True
+                    aggressors[s].append(st)
+        for s in dealt:
+            n = self.stats[ids[s]].n
+            n["hands"] += 1
+            n["vpip"] += s in vp
+            n["pfr"] += s in pf
+        for seat, cards in r.get("shown", {}).items():
+            s = int(seat)
+            i = INDEX[cards[0]], INDEX[cards[1]]
+            k = int(np.flatnonzero(COMBO == (BITS[i[0]] | BITS[i[1]]))[0])
+            for st in aggressors.get(s, []):
+                nb = {"flop": 3, "turn": 4, "river": 5}[st]
+                n = self.stats[ids[s]].n
+                n["shown_bets"] += 1
+                n["bluffs"] += board_strength(r["board"][:nb])[k] < 0.5
 
-    def _range_for(self, seat, pre, board):
-        """Uniform combo prior: robust against wide and unpredictable opponent ranges."""
-        return COMBOS_BY_RANK, 0.98
+    def is_station(self, pid):
+        """Seen enough to know this player calls almost anything."""
+        o = self.stats[pid]
+        return o.n["hands"] >= 12 and o.n["fb_opp"] >= 4 and o.vpip >= 0.55 and o.fold_bet <= 0.30
 
-    def _post_filter(self, seat, post_aggr, post_call):
-        """Return (min_strength_tuple, allow_draws) for opponent's postflop actions."""
-        return None, False
+    # ---------- ranges ----------
+    def ranges(self, s):
+        """Weight vector over the 1326 combos for every opponent still in the hand."""
+        opps = [i for i in range(len(s.players)) if i != s.seat and not s.folded[i]]
+        dead = 0
+        for c in s.hole_cards + s.board:
+            dead |= card(c)
+        live = ((COMBO & dead) == 0).astype(float)
+        W = {i: live.copy() for i in opps}
+        raises, street, level, bet_level = 0, "preflop", self.bb, 0
+        pot, bets = 150, defaultdict(int, {0: 50, 1: self.bb})
+        acted = {}
+        for a in s.history:
+            i, act, st = a["seat"], a["action"], a["street"]
+            if st != street:
+                street, bets, bet_level = st, defaultdict(int), 0
+            amt = a.get("amount", 0)
+            added = amt - bets[i] if act in ("raise", "bet") else amt if act == "call" else 0
+            if i in W:
+                o = self.stats[s.players[i]]
+                if st == "preflop":
+                    if act in ("raise", "bet"):
+                        t = o.pfr if raises == 0 else o.threebet if raises == 1 else min(0.04, o.threebet)
+                        if amt >= 40 * self.bb:  # shoves: maniacs do it wider
+                            t = max(0.035, min(t, 0.08) if o.pfr < 0.35 else o.pfr * 0.6)
+                        acted[i] = (sig((max(t, 0.025) - CPCT) / 0.025) + 0.01, True)
+                    elif act == "call":
+                        hi = min(0.95, o.vpip * 1.1 + 0.05) if raises <= 1 else min(0.2, o.vpip * 0.6)
+                        lo = min(o.threebet if raises else o.pfr * 0.6, hi * 0.5)
+                        acted[i] = (sig((hi - CPCT) / 0.04) * (0.25 + 0.75 * sig((CPCT - lo) / 0.03)) + 0.01, False)
+                else:
+                    nb = {"flop": 3, "turn": 4, "river": 5}[st]
+                    st_ = self.strength(s.board[:nb])
+                    frac = added / max(pot, 1)
+                    if act in ("raise", "bet"):
+                        t = P["bet_t"] - 0.6 * (o.agg - 0.30) + 0.08 * min(frac, 1.5) + (0.12 if bet_level else 0)
+                        b = min(0.6, o.bluff * (0.5 + o.agg / 0.6))
+                        W[i] *= b + (1 - b) * sig((st_ - min(t, 0.93)) / 0.07)
+                    elif act == "call":
+                        t = P["call_t"] + 0.15 * min(frac, 1.5) - 0.5 * (0.45 - o.fold_bet)
+                        W[i] *= 0.08 + 0.92 * sig((st_ - t) / 0.09)
+                    elif act == "check":
+                        W[i] *= 1 - 0.35 * sig((st_ - 0.85) / 0.05)
+            if act in ("raise", "bet"):
+                if st == "preflop":
+                    raises += 1
+                bet_level += 1
+                bets[i] = amt
+            elif act == "call":
+                bets[i] += amt
+            pot += max(added, 0)
+        for i in W:
+            if i in acted:
+                W[i] *= acted[i][0]
+            if W[i].sum() <= 0:
+                W[i] = live.copy()
+        return W
 
-    def _equity(self, s, live_seats, pre, post_aggr, post_call, sims=None):
-        """Monte Carlo equity vs action-filtered opponent ranges."""
-        hole = s.hole_cards
-        board = list(s.board)
-        used = set(hole) | set(board)
-        deck = [c for c in DECK if c not in used]
-        need = 5 - len(board)
-        opponents = []
-        for seat in live_seats:
-            if seat == s.seat:
-                continue
-            idxs, _ = self._range_for(seat, pre, board)
-            filt, draws = self._post_filter(seat, post_aggr, post_call)
-            opponents.append((idxs, filt, draws))
-        if not opponents:
-            return 1.0
-        if sims is None:
-            sims = 220 if len(opponents) <= 2 else 160
-        rng = self.rng
-        wins = 0.0
-        done = 0
-        for _ in range(sims):
-            draw = rng.sample(deck, need)
-            full_board = board + draw
-            used_now = used | set(draw)
-            opp_hands = []
-            ok = True
-            for idxs, filt, draws_ok in opponents:
-                hand = None
-                for _try in range(14):
-                    c1, c2, _ = COMBOS[idxs[rng.randrange(len(idxs))]]
-                    if c1 in used_now or c2 in used_now:
-                        continue
-                    if filt is not None:
-                        st = best7([c1, c2] + full_board)
-                        if not _strength_fits(st, filt[0], filt[1] if len(filt) > 1 else 0):
-                            if not (draws_ok and _has_draw([c1, c2], full_board)):
-                                continue
-                    hand = (c1, c2)
-                    break
-                if hand is None:
-                    ok = False
-                    break
-                opp_hands.append(hand)
-                used_now = used_now | {hand[0], hand[1]}
-            if not ok:
-                continue
-            me = best7(list(hole) + full_board)
-            best_opp = max(best7(list(h) + full_board) for h in opp_hands)
-            if me > best_opp:
-                wins += 1.0
-            elif me == best_opp:
-                wins += 0.5
-            done += 1
-        return wins / done if done else 0.5
+    def strength(self, board):
+        key = "".join(board)
+        if key not in self.cache:
+            if len(self.cache) > 50:
+                self.cache.clear()
+            self.cache[key] = board_strength(board)
+        return self.cache[key]
 
-    def _decide(self, s: State) -> dict:
-        live_seats = [i for i, f in enumerate(s.folded) if not f]
-        opps = max(1, len(live_seats) - 1)
-        if len(s.players) == self.n:
-            self.seat_to_pid = {i: s.players[i] for i in range(self.n)}
-        pre, post_aggr, post_call, raises = self._parse_history(s)
-        if s.street == "preflop":
-            return self._preflop(s, live_seats, pre, raises)
-        eq = self._equity(s, live_seats, pre, post_aggr, post_call)
-        return self._postflop(s, live_seats, pre, post_aggr, post_call, raises, eq)
+    def sample(self, s, W, M):
+        """Sample opponent hands and runouts. Returns my score, opp scores (K x M), opp combo ids."""
+        dead = 0
+        mine = 0
+        for c in s.hole_cards:
+            mine |= card(c)
+        bm = 0
+        for c in s.board:
+            bm |= card(c)
+        dead = mine | bm
+        used = np.full(M, dead, np.int64)
+        ok = np.ones(M, bool)
+        ids = []
+        for w in W.values():
+            cdf = np.cumsum(w)
+            k = np.searchsorted(cdf, self.rng.random(M) * cdf[-1], "right").clip(0, 1325)
+            ok &= (used & COMBO[k]) == 0
+            used |= COMBO[k]
+            ids.append(k)
+        used = used[ok]
+        ids = [k[ok] for k in ids]
+        m = len(used)
+        board = np.full(m, bm, np.int64)
+        need = 5 - len(s.board)
+        if need:
+            r = self.rng.random((m, 52))
+            r[(used[:, None] & BITS[None, :]) != 0] = 2.0
+            d = np.argpartition(r, need, axis=1)[:, :need]
+            board |= np.bitwise_or.reduce(BITS[d], axis=1)
+        me = evaluate(board | mine)
+        opp = np.stack([evaluate(board | COMBO[k]) for k in ids])
+        return me, opp, ids
 
-    def _raise_size(self, s, frac, mult_bb=0):
-        pot = s.pot
-        base = s.my_bet + s.to_call + max(int(pot * frac), mult_bb * self.bb)
-        return s.clamp_raise(base)
+    @staticmethod
+    def share(me, opp, mask):
+        """My share of the pot per sample against the opponents selected by mask."""
+        o = np.where(mask, opp, -1)
+        best = o.max(axis=0)
+        ties = (o == me).sum(axis=0)
+        return np.where(me > best, 1.0, np.where(me == best, 1.0 / (1 + ties), 0.0))
 
-    def _hand_eq(self, cards, n):
-        return PREFLOP_EQ[_hand_key(cards[0], cards[1])][min(n, 5) - 1] / 1000.0
+    # ---------- decisions ----------
+    def act(self, s):
+        if not any(not s.folded[i] for i in range(len(s.players)) if i != s.seat):
+            return check() if s.can_check else call()
+        return self.preflop(s) if s.street == "preflop" else self.postflop(s)
 
-    def _preflop(self, s, live_seats, pre, raises) -> dict:
+    def in_position(self, s):
+        order = lambda i: i  # postflop order is seat order: higher seat acts later
+        return all(order(s.seat) > order(i) for i in range(len(s.players)) if i != s.seat and not s.folded[i])
+
+    def preflop(self, s):
         bb = self.bb
-        pos = s.seat
-        pot = s.pot
-        to_call = s.to_call
-        stack = s.my_stack
-        pot_odds = to_call / (pot + to_call) if to_call > 0 else 0.0
-        bb_call = to_call / max(1, bb)
-        e1 = self._hand_eq(s.hole_cards, 1)
-        en = self._hand_eq(s.hole_cards, max(1, len(live_seats) - 1))
-        opps_live = [i for i in live_seats if i != s.seat]
-        stations = [i for i in opps_live if self._is_station(i)]
-        tight_blinds = sum(1 for i in opps_live if self._is_tight(i))
-        r1, r2 = sorted((_RV[c[0]] for c in s.hole_cards), reverse=True)
+        k = INDEX[s.hole_cards[0]], INDEX[s.hole_cards[1]]
+        pct = PCT[_name(*k)]
         suited = s.hole_cards[0][1] == s.hole_cards[1][1]
-        spec = (r1 == r2 and r1 <= 9) or (suited and (r1 - r2) <= 3 and r1 <= 11)
-
-        # Unopened pot: open/steal based on heads-up equity
-        if raises == 0:
-            if stations:
-                if s.can_raise and e1 >= 0.62:
-                    return s.clamp_raise(max(s.min_raise, int(4.5 * bb) + to_call))
-                if to_call == 0:
-                    return check()
-                if to_call <= 1.5 * bb:
-                    return call()
-                return fold()
-            thresholds = {0: 0.58, 1: 0.60, 2: 0.59, 3: 0.56, 4: 0.54, 5: 0.52}
-            th = thresholds.get(pos, 0.56)
-            if tight_blinds >= 1 and pos >= 4:
-                th -= 0.02
-            if s.can_raise and e1 >= th:
-                size = 3.0 if pos <= 3 else 2.6
-                return s.clamp_raise(max(s.min_raise, int(size * bb) + to_call))
-            if to_call == 0:
+        raises = [a for a in s.history if a["action"] in ("raise", "bet")]
+        limpers = sum(a["action"] == "call" for a in s.history) if not raises else 0
+        seat = s.seat
+        behind = [i for i in ([0, 1] if seat >= 2 else [1] if seat == 0 else []) + list(range(seat + 1, 6) if seat >= 2 else [])
+                  if not s.folded[i]]
+        if not raises:
+            vp = np.mean([self.stats[s.players[i]].vpip for i in behind]) if behind else 0.3
+            width = float(np.clip(1.0 + (0.30 - vp) * 1.0, 0.8, 1.35))
+            rng_ = {2: P["open_utg"], 3: P["open_hj"], 4: P["open_co"], 5: P["open_btn"], 0: P["open_sb"], 1: 0.22}[seat] * width
+            if limpers:
+                rng_ *= 0.75
+            stations = any(self.is_station(s.players[i]) for i in range(6) if i != seat and not s.folded[i])
+            if s.can_raise and stations and pct < P["st_pre"]:
+                return s.clamp_raise((P["st_open"] + limpers) * bb)
+            if stations and 0 < s.to_call <= bb and pct < P["st_limp"]:
+                return call()
+            if s.can_raise and pct < rng_ and not (stations and P["st_limp"] and pct >= P["st_pre"]):
+                size = P["open_size"] * bb + limpers * bb
+                if vp > 0.45 and pct < 0.12:  # loose callers: charge them
+                    size = (4.5 + limpers) * bb
+                return s.clamp_raise(size)
+            if s.can_check:
                 return check()
-            if to_call <= bb and (en >= 0.24 or spec) and stack > 20 * bb:
+            if (limpers or seat == 0) and s.to_call <= bb and (pct < 0.45 or suited and pct < 0.65):
                 return call()
             return fold()
 
-        # Identify the aggressors (raised preflop)
-        aggressors = [i for i in opps_live if pre[i]["raises"] > 0]
-        if not aggressors:
-            aggressors = opps_live
-        # Equity against the raiser(s)' ranges
-        eq_vs = self._equity(s, aggressors[:2] + [s.seat], pre, {}, {}, sims=120)
-        last_raise_seat = None
-        for h in reversed(s.history):
-            if h.get("street") == "preflop" and h.get("action") in ("raise", "allin"):
-                last_raise_seat = h.get("seat")
-                break
-        if raises >= 2:
-            eq_last = self._equity(s, [last_raise_seat, s.seat] if last_raise_seat is not None else live_seats,
-                                   pre, {}, {}, sims=120)
-            if eq_last >= 0.62 and s.can_raise:
-                return self._raise_size(s, 1.0, 3)
-            if eq_last >= pot_odds + 0.045 and bb_call <= 14:
-                return call()
-            return check() if s.can_check else fold()
+        # facing a raise
+        last = raises[-1]
+        opener = self.stats[s.players[last["seat"]]]
+        level = len(raises)
+        big = s.to_call >= 15 * bb
+        W = self.ranges(s)
+        me, opp, _ = self.sample(s, W, 2500 if s.time_bank_ms > 2000 else 500)
+        eq = float(self.share(me, opp, True).mean())
+        odds = s.to_call / (s.pot + s.to_call)
+        ip = self.in_position(s)
 
-        # Single raise: 3-bet for value, call with profit, else fold
-        if eq_vs >= (0.60 if stations else 0.66) and s.can_raise:
-            return s.clamp_raise(max(s.min_raise, s.my_bet + to_call + int(pot * 0.95)))
-        margin = 0.035
-        if stations:
-            margin -= 0.045
-        if spec and bb_call <= 5 and stack / max(1, pot) > 6:
-            margin -= 0.035
-        if pos >= 4:
-            margin -= 0.015
-        if stations and en >= 0.26:
-            margin -= 0.02
-        if eq_vs >= pot_odds + margin:
-            return call()
-        if pos == 1 and bb_call <= 1.0 and eq_vs >= pot_odds + 0.01:
+        if level == 1 and not big:
+            value = float(np.clip(opener.pfr * P["value3"], 0.028, 0.11))
+            if s.can_raise and pct < value:
+                return s.clamp_raise(last["amount"] * (3.0 if ip else 4.0) + s.pot * 0.25)
+            bluffable = suited and (s.hole_cards[0][0] == "A" or s.hole_cards[1][0] == "A") and pct > 0.12
+            if s.can_raise and bluffable and opener.f3bet > 0.55 and self.rng.random() < P["bluff3"] * 6:
+                return s.clamp_raise(last["amount"] * (3.0 if ip else 4.0))
+        elif s.can_raise and (pct < 0.012 or pct < 0.028 and eq > 0.48):
+            return s.clamp_raise(s.max_raise if level >= 2 or big else last["amount"] * 2.5)
+
+        if s.stacks[s.seat] <= s.to_call:  # calling is all-in: pure equity
+            return call() if eq > odds + P["allin_margin"] else fold()
+        real = 1.0 if big else (P["real_ip"] if ip else P["real_oop"])
+        if not big and (suited or s.hole_cards[0][0] == s.hole_cards[1][0]):
+            real += 0.08
+        cap = P["call_cap"] if level == 1 else 0.12
+        if seat == 1 and level == 1:
+            cap = min(0.75, cap * 1.6)
+        if eq * real > odds + P["call_margin"] and (pct < cap or big and eq > odds + 0.08):
             return call()
         return check() if s.can_check else fold()
 
-    def _postflop(self, s, live_seats, pre, post_aggr, post_call, raises, eq) -> dict:
-        pot = s.pot
-        to_call = s.to_call
-        stack = s.my_stack
-        bb = self.bb
-        pot_odds = to_call / (pot + to_call) if to_call > 0 else 0.0
-        street = s.street
-        opps_live = [i for i in live_seats if i != s.seat]
-        stations = [i for i in opps_live if self._is_station(i)]
-        all_stations = bool(opps_live) and len(stations) == len(opps_live)
-        tight_count = sum(1 for i in opps_live if self._is_tight(i))
-        my_aggr = bool(post_aggr[s.seat])
-
-        if to_call > 0:
-            # Calling stations never fold: jam over their bets with strong equity
-            if stations and s.can_raise and eq >= (0.60 if all_stations else 0.66):
-                return all_in()
-            # Value raise over a bet
-            if s.can_raise and eq >= 0.80 and raises < 3:
-                frac = 1.0 if (all_stations or stations) else 0.75
-                return self._raise_size(s, frac, 2)
-            margin = 0.025 if street == "river" else 0.015
-            if all_stations:
-                margin = 0.005
-            elif tight_count == len(opps_live):
-                margin = 0.045
-            # implied odds on earlier streets
-            if street in ("flop", "turn") and stack > pot * 2 and to_call <= pot * 0.5:
-                margin -= 0.015
-            if eq >= pot_odds + margin:
-                return call()
-            return fold()
-
-        # Checked to us: value bet or bluff
+    def postflop(self, s):
+        W = self.ranges(s)
+        bank = s.time_bank_ms
+        M = int(((6000 if len(W) <= 2 else 4000) if bank > 3000 else 1200 if bank > 800 else 300) * P["sims"])
+        me, opp, ids = self.sample(s, W, M)
+        if len(me) < 50:
+            return check() if s.can_check else fold()
+        K, m = opp.shape
+        st = self.strength(s.board)
+        eq = float(self.share(me, opp, True).mean())
+        pot, to_call = s.pot, min(s.to_call, s.my_stack)
+        river, ip = s.street == "river", self.in_position(s)
+        real = 1.0 if river else P["post_real"] + (0.07 if ip else -0.05)
+        if s.my_stack <= to_call:
+            real = 1.0
+        if to_call:
+            base, best = eq * real * (pot + to_call) - to_call, call()
+            if base <= 0:
+                base, best = 0.0, fold()
+        else:
+            base, best = eq * real * pot, check()
         if not s.can_raise:
-            return check()
-        spr = stack / max(1, pot)
-        # Calling stations never fold: shove when equity vs their calling range is strong
-        if stations:
-            non_stations = [i for i in opps_live if i not in stations]
-            eq_st = self._equity(s, stations + [s.seat], pre, post_aggr, post_call, sims=120)
-            th = 0.60 if len(stations) == 1 else 0.63
-            if street == "river":
-                th -= 0.03
-            if non_stations:
-                th += 0.03
-            if eq_st >= th:
-                return all_in()
-            if not non_stations:
-                return check()
+            return best
 
-        avg_fold = sum(self._fold_rate(i) for i in opps_live) / len(opps_live)
-        val_eq = 0.70 if street != "river" else 0.64
-        if avg_fold < 0.45:
-            val_eq -= 0.08
+        stations = [j for j, i in enumerate(W) if s.stacks[i] and self.is_station(s.players[i])]
         if stations:
-            val_eq -= 0.05
-        if eq >= val_eq:
-            frac = 0.75 if (stations or my_aggr or avg_fold < 0.45) else 0.60
-            if street == "river" and eq >= 0.85 and spr <= 2.5:
-                frac = 1.2
-            return self._raise_size(s, frac, 5)
+            # jam when far ahead of what the callers hold
+            mask = np.zeros((K, m), bool)
+            mask[stations] = True
+            need = P["st_jam"] + (0.05 if len(stations) < K else 0.0)
+            if float(self.share(me, opp, mask).mean()) >= need and eq >= 0.45:
+                return raise_to(s.max_raise)
 
-        # Bet big enough to fold out one-pair hands from tight opponents
-        if not stations and tight_count >= 1:
-            fold_rate = max((self._fold_rate(i) for i in opps_live), default=0.4)
-            p_bluff = 0.22 if (eq < 0.62 and tight_count == len(opps_live)) else 0.10
-            p_bluff *= min(1.0, fold_rate / 0.35 + 0.3)
-            if self.rng.random() < p_bluff:
-                return self._raise_size(s, 0.80, 5)
-        return check()
+        margin = (P["raise_margin"] if to_call else P["bet_margin"]) * pot
+        u = self.rng.random((K, m))
+        top = max(s.bets)
+        pot_after_call = pot + to_call
+        targets = [top + f * pot_after_call for f in (0.33, 0.6, 0.9, 1.4)]
+        if s.max_raise - top <= 2.5 * pot_after_call or eq > 0.85:
+            targets.append(s.max_raise)
+        best_ev = base + margin
+        seen = set()
+        opp_seats = list(W)
+        for target in targets:
+            target = int(max(s.min_raise, min(s.max_raise, target)))
+            if target in seen:
+                continue
+            seen.add(target)
+            cost = target - s.my_bet
+            frac = (target - top) / max(pot_after_call, 1)
+            cont = np.zeros((K, m), bool)
+            for j, (i, w) in enumerate(W.items()):
+                o = self.stats[s.players[i]]
+                f = o.fold_bet * (0.62 + 0.55 * min(frac, 2.0)) * P["fold_scale"]
+                if to_call:
+                    f *= 0.75  # someone who already bet folds less often
+                f = float(np.clip(f, 0.03, 0.88))
+                order = np.argsort(st)
+                cw = np.cumsum(w[order])
+                thr = st[order][min(np.searchsorted(cw, f * cw[-1]), 1325)]
+                cont[j] = u[j] < sig((st[ids[j]] - thr) / 0.06)
+                if s.stacks[i] == 0:
+                    cont[j] = True
+            n = cont.sum(axis=0)
+            called = n > 0
+            sh = self.share(me, opp, cont)
+            opp_add = target - np.array([s.bets[i] for i in opp_seats])
+            opp_add = np.minimum(opp_add, [s.stacks[i] for i in opp_seats])
+            final = pot + cost + (cont * opp_add[:, None]).sum(axis=0)
+            r = 1.0 if river or target == s.max_raise else real
+            ev = float(np.where(called, sh * r * final - cost, pot).mean())
+            if called.any():
+                eq_called = float(sh[called].mean())
+                if not river and target < s.max_raise:
+                    # being raised hurts medium hands
+                    aggr = np.mean([self.stats[s.players[i]].agg for i in opp_seats])
+                    ev -= aggr * 0.25 * cost * max(0.0, 0.8 - eq_called) * float(called.mean())
+                if target == s.max_raise and cost > 2 * pot and eq_called < 0.5:
+                    continue
+            if ev > best_ev:
+                best_ev, best = ev, raise_to(target)
+        return best
 
 
 if __name__ == "__main__":
-    run(MyBot())
+    import json, os
+    P.update(json.loads(os.environ.get("BOT_PARAMS", "{}")))
+    run(PokerBot())
